@@ -1,0 +1,140 @@
+name: Auto Build APK with UID
+
+on:
+  workflow_dispatch:
+    inputs:
+      uid:
+        description: 'UID user yang request build'
+        required: true
+        type: string
+      app_name:
+        description: 'Nama aplikasi custom (opsional, kosongkan pakai default)'
+        required: false
+        type: string
+        default: ''
+      zip_url:
+        description: 'URL ZIP project khusus (dikirim bot, optional)'
+        required: false
+        type: string
+        default: ''
+      icon_url:
+        description: 'URL custom icon (optional)'
+        required: false
+        type: string
+      build_mode:
+        description: 'Mode build (release/debug)'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      obfuscate:
+        description: 'Build dengan obfuscation (tidak berlaku untuk native)'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # ── 1. Checkout repo BASEPISING ──
+      - name: Checkout BASEPISING
+        uses: actions/checkout@v4
+
+      # ── 1b. Timpa project dengan ZIP khusus dari bot (jika ada) ──
+      - name: Ekstrak ZIP khusus
+        if: ${{ inputs.zip_url != '' }}
+        run: |
+          set -e
+          curl -fL -sS -o /tmp/custom.zip "${{ inputs.zip_url }}" \
+            || curl -fL -sS -H "Authorization: Bearer ${{ github.token }}" -o /tmp/custom.zip "${{ inputs.zip_url }}"
+          rm -rf /tmp/custom && mkdir -p /tmp/custom
+          unzip -q -o /tmp/custom.zip -d /tmp/custom
+          # kalau isi ZIP dibungkus 1 folder, masuk ke dalamnya
+          ROOT=/tmp/custom
+          if [ "$(ls -A "$ROOT" | wc -l)" = "1" ] && [ -d "$ROOT/$(ls -A "$ROOT")" ]; then
+            ROOT="$ROOT/$(ls -A "$ROOT")"
+          fi
+          # kalau ZIP-nya langsung project Android (ada gradlew di root), taruh di android/
+          if [ -f "$ROOT/gradlew" ] && [ ! -d "$ROOT/android" ]; then
+            mkdir -p android
+            cp -a "$ROOT"/. android/
+          else
+            cp -a "$ROOT"/. .
+          fi
+          ls -la android | head -20
+
+      # ── 2. Setup Java (Gradle butuh JDK 17) ──
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ── 3. Download custom icon (kalau ada) + generate semua res ikon ──
+      - name: Download custom icon (jika ada)
+        if: ${{ inputs.icon_url != '' }}
+        continue-on-error: true
+        run: |
+          mkdir -p assets/icon
+          curl -L -sS -o assets/icon/custom_icon.png "${{ inputs.icon_url }}"
+          python3 generate_icons.py --input assets/icon/custom_icon.png --output android/app/src/main/res
+
+      # ── 4. Inject UID ke assets/uid.json (dibaca app saat runtime) ──
+      - name: Inject UID ke aplikasi
+        run: |
+          mkdir -p android/app/src/main/assets
+          printf '{"uid":"%s"}' '${{ inputs.uid }}' > android/app/src/main/assets/uid.json
+          cat android/app/src/main/assets/uid.json
+
+      # ── 5. Ganti nama aplikasi (android:label) kalau user kasih custom ──
+      - name: Set custom app name (jika ada)
+        if: ${{ inputs.app_name != '' }}
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          python3 - "$MANIFEST" "${{ inputs.app_name }}" << 'PYEOF'
+          import re, sys
+          path = sys.argv[1]
+          name = re.sub(r'[<>&"]', '', sys.argv[2]).strip() or 'BASEPISING'
+          with open(path, 'r', encoding='utf-8') as f:
+              xml = f.read()
+          xml = re.sub(r'android:label="[^"]*"', 'android:label="%s"' % name, xml, count=1)
+          with open(path, 'w', encoding='utf-8') as f:
+              f.write(xml)
+          print('App name diganti jadi:', name)
+          PYEOF
+          grep -o 'android:label="[^"]*"' "$MANIFEST" | head -3
+
+      # ── 6. Build APK lewat Gradle (project Android native) ──
+      - name: Build APK
+        run: |
+          cd android
+          chmod +x gradlew
+          if [ "${{ inputs.build_mode }}" = "debug" ]; then
+            ./gradlew assembleDebug --no-daemon
+          else
+            ./gradlew assembleRelease --no-daemon
+          fi
+
+      # ── 7. Rename APK dengan UID ──
+      - name: Rename APK dengan UID
+        run: |
+          MODE="${{ inputs.build_mode }}"
+          SRC_DIR="android/app/build/outputs/apk/$MODE"
+          cd "$SRC_DIR"
+          ts=$(date +%s)
+          mv "app-$MODE.apk" "ZSNZ_${{ inputs.uid }}_${ts}.apk"
+          ls -la ZSNZ_*.apk
+          cp ZSNZ_*.apk "$GITHUB_WORKSPACE/"
+
+      # ── 8. Upload artifact ──
+      - name: Upload artifact APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-release
+          path: ZSNZ_*.apk
+          retention-days: 7
