@@ -114,13 +114,12 @@ jobs:
       - name: Setup Android SDK (khusus Gradle / Native / Kotlin)
         if: steps.detect.outputs.type == 'gradle'
         uses: android-actions/setup-android@v3
-        with:
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
 
-      - name: Accept Android SDK licenses
+      - name: Accept Android SDK licenses & install tools
         if: steps.detect.outputs.type == 'gradle'
         run: |
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Build Flutter APK
         if: steps.detect.outputs.type == 'flutter'
