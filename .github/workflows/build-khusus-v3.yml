@@ -1,0 +1,231 @@
+name: Build Khusus V3 (Universal APK Builder)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "URL ZIP project (GitHub Release asset)"
+        required: true
+        type: string
+      tag:
+        description: "Tag unik build (dipakai untuk nama artifact)"
+        required: true
+        type: string
+      build_type:
+        description: "Mode build: debug atau release"
+        required: false
+        default: "release"
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validasi input
+        run: |
+          if [ -z "${{ inputs.zip_url }}" ]; then
+            echo "::error::Input zip_url kosong."
+            exit 1
+          fi
+          if [ -z "${{ inputs.tag }}" ]; then
+            echo "::error::Input tag kosong."
+            exit 1
+          fi
+
+      - name: Download ZIP project
+        env:
+          ZIP_URL: ${{ inputs.zip_url }}
+        run: |
+          curl -L --fail --retry 3 --retry-delay 2 -o project.zip "$ZIP_URL"
+          ls -lh project.zip
+
+      - name: Extract ZIP project
+        run: |
+          rm -rf build_src
+          mkdir -p build_src
+          unzip -q project.zip -d build_src
+          echo "Isi root build_src:"
+          ls -la build_src
+
+      - name: Deteksi tipe project (Flutter / Gradle / gradlew / Native / Kotlin / Campuran)
+        id: detect
+        shell: bash
+        run: |
+          set -e
+
+          # 1. Cek Flutter (pubspec.yaml)
+          FLUTTER_FILE=$(find build_src -maxdepth 5 -name "pubspec.yaml" \
+            -not -path "*/.dart_tool/*" \
+            -not -path "*/build/*" \
+            -not -path "*/node_modules/*" | head -n 1 || true)
+          if [ -n "$FLUTTER_FILE" ]; then
+            PROJECT_DIR=$(dirname "$FLUTTER_FILE")
+            echo "type=flutter" >> "$GITHUB_OUTPUT"
+            echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+            echo "Detected: FLUTTER at $PROJECT_DIR"
+            exit 0
+          fi
+
+          # 2. Cek Android Gradle / gradlew / Native / Kotlin / Compose
+          GRADLE_FILE=$(find build_src -maxdepth 5 \( \
+            -name "settings.gradle.kts" -o \
+            -name "settings.gradle" -o \
+            -name "gradlew" \
+          \) -not -path "*/build/*" \
+             -not -path "*/.gradle/*" \
+             -not -path "*/node_modules/*" | head -n 1 || true)
+          if [ -n "$GRADLE_FILE" ]; then
+            PROJECT_DIR=$(dirname "$GRADLE_FILE")
+            echo "type=gradle" >> "$GITHUB_OUTPUT"
+            echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+            echo "Detected: GRADLE/NATIVE/KOTLIN at $PROJECT_DIR"
+            exit 0
+          fi
+
+          # 3. Fallback: cari build.gradle / build.gradle.kts
+          BUILD_GRADLE=$(find build_src -maxdepth 5 \( \
+            -name "build.gradle.kts" -o \
+            -name "build.gradle" \
+          \) -not -path "*/build/*" \
+             -not -path "*/.gradle/*" \
+             -not -path "*/node_modules/*" | head -n 1 || true)
+          if [ -n "$BUILD_GRADLE" ]; then
+            PROJECT_DIR=$(dirname "$BUILD_GRADLE")
+            echo "type=gradle" >> "$GITHUB_OUTPUT"
+            echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+            echo "Detected: GRADLE (fallback) at $PROJECT_DIR"
+            exit 0
+          fi
+
+          echo "::error::Tidak dapat mendeteksi project Flutter maupun Android Gradle/Native/Kotlin di dalam ZIP."
+          exit 1
+
+      - name: Bersihkan cache lama dalam ZIP
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          rm -rf android/.gradle android/build android/local.properties .gradle build .dart_tool .flutter-plugins-dependencies
+
+      - name: Auto-fix project Flutter (compileSdk jika butuh API 37)
+        if: steps.detect.outputs.type == 'flutter'
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          if grep -q "permission_handler" pubspec.yaml; then
+            if [ -f "android/app/build.gradle.kts" ]; then
+              sed -i -E 's/compileSdk\s*=\s*3[0-6]/compileSdk = 37/g' android/app/build.gradle.kts
+            elif [ -f "android/app/build.gradle" ]; then
+              sed -i -E 's/compileSdk(Version)?\s+3[0-6]/compileSdk 37/g' android/app/build.gradle
+            fi
+            echo "Auto-checked compileSdk for permission_handler."
+          fi
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Flutter SDK (khusus project Flutter)
+        if: steps.detect.outputs.type == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: false
+          flutter-version: "3.50.3"
+
+      - name: Setup Android SDK (khusus Gradle / Native / Kotlin / Compose)
+        if: steps.detect.outputs.type == 'gradle'
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER=$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n 1)
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0"
+
+      - name: Build Flutter APK
+        if: steps.detect.outputs.type == 'flutter'
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          echo "=== Cek lokasi & versi Flutter ==="
+          which flutter
+          flutter --version
+          dart --version
+
+          DART_VER=$(dart --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+          echo "Dart terdeteksi: $DART_VER"
+
+          flutter pub get
+          MODE="${{ inputs.build_type }}"
+          build_flutter() {
+            if [ "$MODE" = "debug" ]; then
+              flutter build apk --debug
+            else
+              flutter build apk --release || flutter build apk --debug
+            fi
+          }
+          for attempt in 1 2; do
+            echo "=== Flutter Build Attempt $attempt ==="
+            if build_flutter; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              echo "Build gagal, mencoba ulang dalam 20 detik..."
+              sleep 20
+            fi
+          done
+          exit 1
+
+      - name: Ensure Gradle wrapper & Build Android APK
+        if: steps.detect.outputs.type == 'gradle'
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ] || [ ! -f "gradlew" ]; then
+            echo "Gradle wrapper belum lengkap, membuat ulang wrapper 8.10.2..."
+            gradle wrapper --gradle-version 8.10.2
+          fi
+          chmod +x gradlew
+          MODE="${{ inputs.build_type }}"
+          build_gradle() {
+            if [ "$MODE" = "debug" ]; then
+              ./gradlew assembleDebug --no-daemon --stacktrace
+            else
+              ./gradlew assembleRelease --no-daemon --stacktrace || ./gradlew assembleDebug --no-daemon --stacktrace
+            fi
+          }
+          for attempt in 1 2; do
+            echo "=== Gradle Build Attempt $attempt ==="
+            if build_gradle; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              echo "Build gagal, mencoba ulang dalam 20 detik..."
+              sleep 20
+            fi
+          done
+          exit 1
+
+      - name: Kumpulkan output APK
+        if: always()
+        run: |
+          mkdir -p output_apk
+          find "${{ steps.detect.outputs.dir }}" -type f -name "*.apk" \
+            -not -path "*/.gradle/*" \
+            -exec cp {} output_apk/ \; || true
+          ls -lh output_apk/ || true
+
+      - name: Upload APK artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.tag }}
+          path: output_apk/*.apk
+          if-no-files-found: warn
+          retention-days: 1
