@@ -69,7 +69,7 @@ jobs:
             exit 0
           fi
 
-          # 2. Cek Android Gradle / Native / Kotlin / Compose
+          # 2. Cek Android Gradle / Native / Kotlin / Compose (termasuk AfkKeeperBase)
           GRADLE_FILE=$(find build_src -maxdepth 4 \( \
             -name "settings.gradle.kts" -o \
             -name "settings.gradle" -o \
@@ -83,7 +83,7 @@ jobs:
             exit 0
           fi
 
-          # 3. Fallback: cari build.gradle / build.gradle.kts yang punya plugin android
+          # 3. Fallback: cari build.gradle / build.gradle.kts
           BUILD_GRADLE=$(find build_src -maxdepth 4 \( -name "build.gradle.kts" -o -name "build.gradle" \) \
             -not -path "*/build/*" -not -path "*/.gradle/*" | head -n 1 || true)
           if [ -n "$BUILD_GRADLE" ]; then
@@ -107,13 +107,19 @@ jobs:
         if: steps.detect.outputs.type == 'flutter'
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.41.9"
+          flutter-version: "3.50.3"
           channel: "stable"
-          cache: true
+          cache: false
 
       - name: Setup Android SDK (khusus Gradle / Native / Kotlin)
         if: steps.detect.outputs.type == 'gradle'
         uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.10.2 (khusus project Gradle tanpa gradlew)
+        if: steps.detect.outputs.type == 'gradle'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
 
       - name: Accept Android SDK licenses & install tools
         if: steps.detect.outputs.type == 'gradle'
@@ -121,10 +127,24 @@ jobs:
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
+      - name: Verifikasi font & assets Flutter
+        if: steps.detect.outputs.type == 'flutter'
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          echo "Cek folder font/assets:"
+          ls -la fonts/ font/ assets/ 2>/dev/null || true
+          if [ -f "font/LAVNYONG.ttf" ] && [ ! -f "fonts/LAVNYONG.ttf" ]; then
+            mkdir -p fonts
+            cp "font/LAVNYONG.ttf" "fonts/LAVNYONG.ttf"
+            echo "Copied font/LAVNYONG.ttf -> fonts/LAVNYONG.ttf"
+          fi
+
       - name: Build Flutter APK
         if: steps.detect.outputs.type == 'flutter'
         working-directory: ${{ steps.detect.outputs.dir }}
         run: |
+          flutter --version
+          flutter clean
           flutter pub get
           MODE="${{ inputs.build_type }}"
           if [ "$MODE" = "debug" ]; then
@@ -133,20 +153,22 @@ jobs:
             flutter build apk --release || flutter build apk --debug
           fi
 
-      - name: Ensure Gradle wrapper & Build Android APK
+      - name: Build Android / Kotlin / Compose APK
         if: steps.detect.outputs.type == 'gradle'
         working-directory: ${{ steps.detect.outputs.dir }}
         run: |
-          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ] || [ ! -f "gradlew" ]; then
-            echo "Gradle wrapper belum lengkap, membuat ulang wrapper 8.10.2..."
-            gradle wrapper --gradle-version 8.10.2
-          fi
-          chmod +x gradlew
           MODE="${{ inputs.build_type }}"
-          if [ "$MODE" = "debug" ]; then
-            ./gradlew assembleDebug --no-daemon --stacktrace
+          if [ -f "gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x gradlew
+            BUILD_CMD="./gradlew"
           else
-            ./gradlew assembleRelease --no-daemon --stacktrace || ./gradlew assembleDebug --no-daemon --stacktrace
+            echo "gradlew tidak ditemukan di ZIP (seperti AfkKeeperBase), memakai Gradle 8.10.2 langsung..."
+            BUILD_CMD="gradle"
+          fi
+          if [ "$MODE" = "debug" ]; then
+            $BUILD_CMD assembleDebug --no-daemon --stacktrace
+          else
+            $BUILD_CMD assembleRelease --no-daemon --stacktrace || $BUILD_CMD assembleDebug --no-daemon --stacktrace
           fi
 
       - name: Kumpulkan output APK
