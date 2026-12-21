@@ -111,10 +111,13 @@ jobs:
           channel: "stable"
           cache: true
 
-      - name: Accept Android SDK licenses & install SDK 35
+      - name: Setup Android SDK (khusus Gradle / Native / Kotlin)
+        if: steps.detect.outputs.type == 'gradle'
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses & install tools
         if: steps.detect.outputs.type == 'gradle'
         run: |
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
